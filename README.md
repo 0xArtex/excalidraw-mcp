@@ -15,13 +15,13 @@ Let your AI agent run a live Excalidraw canvas and draw diagrams. This repo prov
 
 ## Hosted Instance
 
-A public instance is running at `https://excalidraw-mcp.up.railway.app` — no setup needed.
+There is no public hosted instance any more. Run your own (see below) and point your client at it:
 
 ```json
 {
   "mcpServers": {
     "excalidraw": {
-      "url": "https://excalidraw-mcp.up.railway.app/mcp"
+      "url": "http://localhost:3000/mcp"
     }
   }
 }
@@ -61,16 +61,16 @@ docker run -p 3000:3000 -e PUBLIC_URL=https://your-domain.com excalidraw-mcp
 
 ## Configure MCP Clients
 
-The MCP server can be connected via Streamable HTTP (hosted) or stdio (local).
+The MCP server can be connected via Streamable HTTP (a server you run) or stdio (local).
 
 ### Claude Desktop
 
-**Hosted:**
+**Streamable HTTP (your own server):**
 ```json
 {
   "mcpServers": {
     "excalidraw": {
-      "url": "https://excalidraw-mcp.up.railway.app/mcp"
+      "url": "http://localhost:3000/mcp"
     }
   }
 }
@@ -107,7 +107,7 @@ Config location: `.cursor/mcp.json`
 {
   "mcpServers": {
     "excalidraw": {
-      "url": "https://excalidraw-mcp.up.railway.app/mcp"
+      "url": "http://localhost:3000/mcp"
     }
   }
 }

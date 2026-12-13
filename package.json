@@ -19,7 +19,8 @@
     "dev:server": "npx tsc --watch",
     "production": "npm run build && npm run canvas",
     "prepublishOnly": "npm run build",
-    "type-check": "npx tsc --noEmit"
+    "type-check": "npx tsc --noEmit",
+    "test": "npm run build:server && node test/session-isolation.mjs"
   },
   "dependencies": {
     "@excalidraw/excalidraw": "^0.18.0",

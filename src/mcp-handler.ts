@@ -15,15 +15,14 @@ import {
 } from './sessions.js';
 import { exportSessionToImage } from './imageExport.js';
 
-// Current session context (set per request)
-let currentSessionId: string | null = null;
-
-export function setCurrentSession(sessionId: string): void {
-  currentSessionId = sessionId;
+// The diagram one MCP connection is working on. Every connection gets its own,
+// so two clients on the same server never share a diagram.
+export interface McpSessionContext {
+  sessionId: string | null;
 }
 
-export function getCurrentSession(): string | null {
-  return currentSessionId;
+export function createSessionContext(): McpSessionContext {
+  return { sessionId: null };
 }
 
 // Get public URL from environment
@@ -303,8 +302,9 @@ async function callInternalApi(method: string, path: string, body?: any): Promis
 
 // Handle MCP tool calls
 export async function handleMcpToolCall(
-  toolName: string, 
-  args: any
+  toolName: string,
+  args: any,
+  context: McpSessionContext
 ): Promise<{ content: Array<{ type: string; text: string }>; isError?: boolean }> {
   try {
     const publicUrl = getPublicUrl();
@@ -313,8 +313,8 @@ export async function handleMcpToolCall(
       case 'start_diagram': {
         const params = z.object({ title: z.string().optional() }).parse(args || {});
         const session = createSession();
-        currentSessionId = session.id;
-        
+        context.sessionId = session.id;
+
         if (params.title) {
           updateSessionTitle(session.id, params.title);
         }
@@ -337,12 +337,12 @@ You can now create elements. When done, call \`finish_diagram\` to get a shareab
       
       case 'create_element': {
         const params = ElementSchema.parse(args);
-        
-        if (!currentSessionId) {
-          const session = createSession();
-          currentSessionId = session.id;
+
+        if (!context.sessionId) {
+          context.sessionId = createSession().id;
         }
-        
+        const sessionId = context.sessionId;
+
         const id = generateId();
         const element: ServerElement = {
           id,
@@ -355,7 +355,7 @@ You can now create elements. When done, call \`finish_diagram\` to get a shareab
         const excalidrawElement = convertTextToLabel(element);
         
         // Call internal API
-        await callInternalApi('POST', `/api/sessions/${currentSessionId}/elements`, excalidrawElement);
+        await callInternalApi('POST', `/api/sessions/${sessionId}/elements`, excalidrawElement);
         
         return {
           content: [{ type: 'text', text: `✅ Created ${params.type} at (${params.x}, ${params.y})` }]
@@ -365,11 +365,11 @@ You can now create elements. When done, call \`finish_diagram\` to get a shareab
       case 'batch_create_elements': {
         const params = z.object({ elements: z.array(ElementSchema) }).parse(args);
         
-        if (!currentSessionId) {
-          const session = createSession();
-          currentSessionId = session.id;
+        if (!context.sessionId) {
+          context.sessionId = createSession().id;
         }
-        
+        const sessionId = context.sessionId;
+
         const elements = params.elements.map(el => {
           const id = generateId();
           return convertTextToLabel({
@@ -381,7 +381,7 @@ You can now create elements. When done, call \`finish_diagram\` to get a shareab
           });
         });
         
-        await callInternalApi('POST', `/api/sessions/${currentSessionId}/elements/batch`, { elements });
+        await callInternalApi('POST', `/api/sessions/${sessionId}/elements/batch`, { elements });
         
         return {
           content: [{ type: 'text', text: `✅ Created ${elements.length} elements` }]
@@ -391,11 +391,12 @@ You can now create elements. When done, call \`finish_diagram\` to get a shareab
       case 'delete_element': {
         const params = ElementIdSchema.parse(args);
         
-        if (!currentSessionId) {
+        const sessionId = context.sessionId;
+        if (!sessionId) {
           throw new Error('No active session. Call start_diagram first.');
         }
-        
-        await callInternalApi('DELETE', `/api/sessions/${currentSessionId}/elements/${params.id}`);
+
+        await callInternalApi('DELETE', `/api/sessions/${sessionId}/elements/${params.id}`);
         
         return {
           content: [{ type: 'text', text: `✅ Deleted element ${params.id}` }]
@@ -405,22 +406,23 @@ You can now create elements. When done, call \`finish_diagram\` to get a shareab
       case 'finish_diagram': {
         const params = FinishDiagramSchema.parse(args || {});
         
-        if (!currentSessionId) {
+        const sessionId = context.sessionId;
+        if (!sessionId) {
           throw new Error('No active session. Call start_diagram first.');
         }
-        
+
         if (params.title) {
-          updateSessionTitle(currentSessionId, params.title);
+          updateSessionTitle(sessionId, params.title);
         }
-        
+
         // Export to image
-        const exportResult = await exportSessionToImage(currentSessionId);
-        
+        const exportResult = await exportSessionToImage(sessionId);
+
         if (exportResult.success && exportResult.imageUrl) {
-          finalizeSession(currentSessionId, exportResult.imageUrl);
+          finalizeSession(sessionId, exportResult.imageUrl);
         }
-        
-        const canvasUrl = `${publicUrl}/canvas/${currentSessionId}`;
+
+        const canvasUrl = `${publicUrl}/canvas/${sessionId}`;
         
         return {
           content: [{

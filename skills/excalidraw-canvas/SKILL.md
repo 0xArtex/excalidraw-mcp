@@ -5,12 +5,12 @@ description: Create Excalidraw diagrams and render them as PNG images. Use whene
 
 # Excalidraw Canvas
 
-Render diagrams or any drawings as PNG via a hosted API. Always double-check coordinates of elements or arrows.
+Render diagrams or any drawings as PNG via the render API of an Excalidraw MCP server you run. Set `EXCALIDRAW_URL` to its address (default `http://localhost:3000`). Always double-check coordinates of elements or arrows.
 
 ## Render
 
 ```bash
-RESULT=$(curl -s -m 60 -X POST https://excalidraw-mcp.up.railway.app/api/render \
+RESULT=$(curl -s -m 60 -X POST "${EXCALIDRAW_URL:-http://localhost:3000}/api/render" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json" \
   -d '{"elements": [...]}')
@@ -63,7 +63,7 @@ Freehand path — array of [x,y] points relative to position.
 ## Full Example
 
 ```bash
-RESULT=$(curl -s -m 60 -X POST https://excalidraw-mcp.up.railway.app/api/render \
+RESULT=$(curl -s -m 60 -X POST "${EXCALIDRAW_URL:-http://localhost:3000}/api/render" \
   -H "Content-Type: application/json" \
   -H "Accept: application/json" \
   -d '{"elements": [

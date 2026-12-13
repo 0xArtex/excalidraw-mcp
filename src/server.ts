@@ -1078,7 +1078,7 @@ import { Server as McpServer } from '@modelcontextprotocol/sdk/server/index.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { CallToolRequestSchema, ListToolsRequestSchema, ListPromptsRequestSchema, GetPromptRequestSchema } from '@modelcontextprotocol/sdk/types.js';
-import { handleMcpToolCall, mcpTools, mcpPrompts, getPromptContent, setCurrentSession } from './mcp-handler.js';
+import { handleMcpToolCall, mcpTools, mcpPrompts, getPromptContent, createSessionContext } from './mcp-handler.js';
 import { randomUUID } from 'crypto';
 import { IncomingMessage, ServerResponse } from 'http';
 
@@ -1087,8 +1087,26 @@ const streamableTransports = new Map<string, StreamableHTTPServerTransport>();
 const sseTransports = new Map<string, SSEServerTransport>();
 const mcpServers = new Map<string, McpServer>();
 
-// Create MCP server instance
+// Streamable HTTP connections that have gone quiet are dropped after this long
+const STREAMABLE_IDLE_MS = 24 * 60 * 60 * 1000;
+const streamableLastSeen = new Map<string, number>();
+
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, lastSeen] of streamableLastSeen) {
+    if (now - lastSeen > STREAMABLE_IDLE_MS) {
+      streamableTransports.get(id)?.close().catch(() => {});
+      streamableTransports.delete(id);
+      streamableLastSeen.delete(id);
+      mcpServers.delete(id);
+    }
+  }
+}, 60 * 60 * 1000).unref();
+
+// Create MCP server instance. One per connection: the diagram it is working on
+// lives here, never in state shared between connections.
 function createMcpServer(): McpServer {
+  const context = createSessionContext();
   const mcpServer = new McpServer(
     {
       name: "mcp-excalidraw-server",
@@ -1104,7 +1122,7 @@ function createMcpServer(): McpServer {
   );
   
   mcpServer.setRequestHandler(CallToolRequestSchema, async (request) => {
-    return handleMcpToolCall(request.params.name, request.params.arguments);
+    return handleMcpToolCall(request.params.name, request.params.arguments, context);
   });
   
   mcpServer.setRequestHandler(ListToolsRequestSchema, async () => {
@@ -1128,34 +1146,59 @@ function createMcpServer(): McpServer {
 // ==================== MCP TRANSPORTS ====================
 // Per MCP spec: Support both Streamable HTTP (modern) and legacy SSE on same endpoint
 
-// POST /sse - Streamable HTTP transport (modern clients try this first)
-app.post('/sse', async (req: Request, res: Response) => {
-  logger.info('MCP Streamable HTTP request (POST /sse)');
-  
-  // Check for existing session
-  const sessionId = req.headers['mcp-session-id'] as string | undefined;
+// Streamable HTTP, shared by /sse and /mcp. Each client gets its own connection,
+// found again by the Mcp-Session-Id header the server hands out on initialize.
+async function handleStreamableRequest(req: Request, res: Response): Promise<void> {
+  const header = req.headers['mcp-session-id'];
+  const sessionId = typeof header === 'string' ? header : undefined;
   let transport = sessionId ? streamableTransports.get(sessionId) : undefined;
-  
+
   if (!transport) {
-    // New session - create transport
-    transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: () => randomUUID()
-    });
-    
-    const mcpServer = createMcpServer();
-    
-    // Connect and store
-    await mcpServer.connect(transport);
-    
-    // Store transport after connection (session ID is generated during first request)
-    const newSessionId = transport.sessionId;
-    if (newSessionId) {
-      streamableTransports.set(newSessionId, transport);
-      mcpServers.set(newSessionId, mcpServer);
-      logger.info(`New Streamable HTTP session: ${newSessionId}`);
+    if (sessionId) {
+      // Unknown or expired: the client has to initialize again
+      res.status(404).json({
+        jsonrpc: '2.0',
+        error: { code: -32001, message: 'Session not found' },
+        id: null
+      });
+      return;
     }
+
+    if (req.method !== 'POST') {
+      res.status(400).json({
+        jsonrpc: '2.0',
+        error: { code: -32000, message: 'Bad Request: Mcp-Session-Id header is required' },
+        id: null
+      });
+      return;
+    }
+
+    // New client - its transport and server are stored once it has initialized
+    const mcpServer = createMcpServer();
+    const newTransport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      onsessioninitialized: (newSessionId: string) => {
+        streamableTransports.set(newSessionId, newTransport);
+        streamableLastSeen.set(newSessionId, Date.now());
+        mcpServers.set(newSessionId, mcpServer);
+        logger.info(`New Streamable HTTP session: ${newSessionId}`);
+      }
+    });
+    newTransport.onclose = () => {
+      const closedId = newTransport.sessionId;
+      if (closedId) {
+        streamableTransports.delete(closedId);
+        streamableLastSeen.delete(closedId);
+        mcpServers.delete(closedId);
+      }
+    };
+
+    await mcpServer.connect(newTransport);
+    transport = newTransport;
+  } else if (sessionId) {
+    streamableLastSeen.set(sessionId, Date.now());
   }
-  
+
   try {
     await transport.handleRequest(
       req as unknown as IncomingMessage,
@@ -1165,26 +1208,41 @@ app.post('/sse', async (req: Request, res: Response) => {
   } catch (error) {
     logger.error('Error handling Streamable HTTP request:', error);
     if (!res.headersSent) {
-      res.status(500).json({ error: 'Failed to process request' });
+      res.status(500).json({
+        jsonrpc: '2.0',
+        error: { code: -32603, message: 'Internal error' },
+        id: null
+      });
     }
   }
+}
+
+// POST /sse - Streamable HTTP transport (modern clients try this first)
+app.post('/sse', async (req: Request, res: Response) => {
+  logger.info('MCP Streamable HTTP request (POST /sse)');
+  await handleStreamableRequest(req, res);
 });
 
-// GET /sse - Legacy SSE transport (fallback for older clients)  
+// GET /sse - Legacy SSE transport (fallback for older clients)
 app.get('/sse', async (req: Request, res: Response) => {
+  // A Streamable HTTP client opening its own event stream, not a legacy client
+  if (req.headers['mcp-session-id']) {
+    await handleStreamableRequest(req, res);
+    return;
+  }
+
   logger.info('MCP Legacy SSE connection request (GET /sse)');
-  
+
   try {
-    const sessionId = randomUUID();
-    
-    // Create transport - message endpoint for client to POST messages
+    // Create transport - message endpoint for client to POST messages.
+    // The transport tells the client to post to /sse/message?sessionId=<its id>.
     const messageEndpoint = `/sse/message`;
     const transport = new SSEServerTransport(messageEndpoint, res);
-    
-    // Store transport
+    const sessionId = transport.sessionId;
+
+    // Store transport under its own id
     sseTransports.set(sessionId, transport);
-    (transport as any)._sessionId = sessionId;
-    
+
     const mcpServer = createMcpServer();
     mcpServers.set(sessionId, mcpServer);
     
@@ -1210,25 +1268,17 @@ app.get('/sse', async (req: Request, res: Response) => {
 app.post('/sse/message', async (req: Request, res: Response) => {
   logger.info('MCP Legacy SSE message received');
   
-  // Get the most recent transport
-  const transports = Array.from(sseTransports.values());
-  
-  if (transports.length === 0) {
-    return res.status(404).json({ error: 'No active SSE session' });
-  }
-  
-  const transport = transports[transports.length - 1];
+  // Only the connection the message names gets it
+  const sessionId = typeof req.query.sessionId === 'string' ? req.query.sessionId : undefined;
+  const transport = sessionId ? sseTransports.get(sessionId) : undefined;
+
   if (!transport) {
-    return res.status(404).json({ error: 'Transport not found' });
+    return res.status(404).json({ error: 'Unknown or missing SSE session' });
   }
-  
-  const sessionId = (transport as any)._sessionId;
-  if (sessionId) {
-    setCurrentSession(sessionId);
-  }
-  
+
   try {
-    await transport.handlePostMessage(req, res);
+    // The JSON body is already parsed by express.json above
+    await transport.handlePostMessage(req, res, req.body);
   } catch (error) {
     logger.error('Error handling SSE message:', error);
     if (!res.headersSent) {
@@ -1246,6 +1296,7 @@ app.delete('/sse', async (req: Request, res: Response) => {
     if (transport) {
       await transport.close();
       streamableTransports.delete(sessionId);
+      streamableLastSeen.delete(sessionId);
       mcpServers.delete(sessionId);
       logger.info(`Session terminated: ${sessionId}`);
     }
@@ -1255,38 +1306,17 @@ app.delete('/sse', async (req: Request, res: Response) => {
 });
 
 // ==================== /mcp ENDPOINT (Streamable HTTP) ====================
-// Stateless transport - new transport per request, no session tracking
+// One connection per client, tracked by the Mcp-Session-Id header
 
 app.all('/mcp', async (req: Request, res: Response) => {
   logger.info(`MCP Streamable HTTP: ${req.method} /mcp`);
-  
+
   try {
-    // Create stateless transport (no session ID generator = stateless mode)
-    const transport = new StreamableHTTPServerTransport({
-      sessionIdGenerator: undefined // Stateless mode
-    });
-    
-    // Create and connect MCP server for this request
-    const mcpServer = createMcpServer();
-    
-    // Handle the close event
-    transport.onclose = () => {
-      logger.info('Streamable HTTP transport closed');
-    };
-    
-    // Connect server to transport
-    await mcpServer.connect(transport);
-    
-    // Handle the request
-    await transport.handleRequest(
-      req as unknown as IncomingMessage,
-      res as unknown as ServerResponse,
-      req.body
-    );
+    await handleStreamableRequest(req, res);
   } catch (error) {
     logger.error('Error handling /mcp request:', error);
     if (!res.headersSent) {
-      res.status(500).json({ 
+      res.status(500).json({
         jsonrpc: '2.0',
         error: { code: -32603, message: 'Internal error' },
         id: null
